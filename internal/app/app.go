@@ -57,6 +57,9 @@ type App struct {
 	// When the last refresh failed, so a broken one isn't retried on
 	// every single request. See refresh.
 	refreshFailedAt time.Time
+	// What that refresh failed with: no connection and a login Spotify
+	// turned down need opposite answers.
+	refreshErr error
 
 	// refreshMu serialises refreshes so a burst of rejected requests
 	// spends one refresh token between them rather than one each. Kept

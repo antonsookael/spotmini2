@@ -2,9 +2,11 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"spotmini-gui/internal/backend"
 	"spotmini-gui/internal/playback"
 )
 
@@ -89,9 +91,14 @@ func TestReadsWaitForTheFirstTokenInsteadOfAsking(t *testing.T) {
 func TestRefreshBacksOffAfterAFailure(t *testing.T) {
 	a := &App{}
 	a.refreshTok = "broken"
+	calls := stubRefresh(t, backend.TokenResponse{AccessToken: "new"}, nil)
 	a.refreshFailedAt = time.Now()
+	a.refreshErr = backend.ErrLoginRejected
 
-	if a.refresh(a.currentAccessToken()) {
+	if err := a.refresh(a.currentAccessToken(), true); !errors.Is(err, backend.ErrLoginRejected) {
+		t.Errorf("err = %v, want the failure it is waiting out", err)
+	}
+	if *calls != 0 {
 		t.Error("refresh tried again inside the cooldown")
 	}
 }
@@ -106,7 +113,7 @@ func TestRefreshIsSingleFlight(t *testing.T) {
 
 	// "old-token" is what this caller was rejected with; the token in
 	// play has moved on, so this must succeed without a network call.
-	if !a.refresh("old-token") {
+	if err := a.refresh("old-token", true); err != nil {
 		t.Error("refresh did not recognise that the token had already been replaced")
 	}
 }
@@ -114,13 +121,81 @@ func TestRefreshIsSingleFlight(t *testing.T) {
 // The cooldown must expire, or one blip disables recovery for the rest
 // of the session.
 func TestRefreshRetriesOnceTheCooldownPasses(t *testing.T) {
-	a := &App{}
-	a.refreshTok = "" // no token, so it stops before any network call
+	a := &App{refreshTok: "good", accessToken: "old"}
 	a.refreshFailedAt = time.Now().Add(-2 * refreshRetryCooldown)
+	a.refreshErr = backend.ErrNetwork
+	stubRefresh(t, backend.TokenResponse{AccessToken: "new"}, nil)
 
-	// Reaching the empty-token check at all proves the cooldown let it
-	// through; a live refresh can't be exercised without a network.
-	if a.refresh(a.currentAccessToken()) {
-		t.Error("refresh claimed success with no refresh token")
+	if err := a.refresh("old", false); err != nil {
+		t.Errorf("err = %v, want a refresh once the cooldown is over", err)
+	}
+}
+
+// stubRefresh stands in for Spotify's token endpoint and counts the calls.
+func stubRefresh(t *testing.T, token backend.TokenResponse, err error) *int {
+	t.Helper()
+	calls := 0
+	real := refreshToken
+	refreshToken = func(string) (backend.TokenResponse, error) {
+		calls++
+		return token, err
+	}
+	t.Cleanup(func() { refreshToken = real })
+	return &calls
+}
+
+// offlineApp is the app as a dropped connection leaves it: the token ran
+// out while offline, and the last refresh failed seconds ago.
+func offlineApp() *App {
+	return &App{
+		accessToken:     "expired",
+		refreshTok:      "good",
+		tokenExpiresAt:  time.Now().Add(-time.Minute),
+		refreshFailedAt: time.Now().Add(-4 * time.Second),
+		refreshErr:      fmt.Errorf("%w: dial tcp", backend.ErrNetwork),
+	}
+}
+
+// Coming back online inside the refresh cooldown: the expired token goes
+// out and earns a 401. That has to end in a refresh, not a browser tab,
+// which is what it did after every longer spell without internet.
+func TestComingBackOnlineRefreshesInsteadOfSigningIn(t *testing.T) {
+	a := offlineApp()
+	calls := stubRefresh(t, backend.TokenResponse{AccessToken: "new", ExpiresAt: time.Now().Add(time.Hour)}, nil)
+
+	got, err := retryOnAuthFailure(a, func(token string) (string, error) {
+		if token == "expired" {
+			return "", playback.ErrAuthExpired
+		}
+		return token, nil
+	})
+
+	if err != nil || got != "new" {
+		t.Errorf("got (%q, %v), want the read to work with the new token", got, err)
+	}
+	if *calls != 1 {
+		t.Errorf("refreshed %d times, want 1", *calls)
+	}
+}
+
+// ErrAuthExpired out of retryOnAuthFailure is what goes with a sign-in, so
+// only a login Spotify turned down may come back as that.
+func TestOnlyARejectedLoginAsksToSignIn(t *testing.T) {
+	cases := []struct {
+		name    string
+		refresh error
+		want    error
+	}{
+		{"still offline", fmt.Errorf("%w: dial tcp", backend.ErrNetwork), playback.ErrUnreachable},
+		{"spotify having trouble", errors.New("spotify returned status 503"), playback.ErrSpotifyDown},
+		{"login revoked", fmt.Errorf("%w: status 400", backend.ErrLoginRejected), playback.ErrAuthExpired},
+	}
+	for _, tc := range cases {
+		a := offlineApp()
+		stubRefresh(t, backend.TokenResponse{}, tc.refresh)
+		_, err := retryOnAuthFailure(a, func(string) (int, error) { return 0, playback.ErrAuthExpired })
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.want)
+		}
 	}
 }

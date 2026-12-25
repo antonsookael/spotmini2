@@ -64,6 +64,8 @@ func failureMessage(err error) string {
 		// into the same refresh that keeps succeeding and the same
 		// rejection behind it.
 		return "Spotify sign-in expired - signing in again"
+	case errors.Is(err, playback.ErrRestricted):
+		return "Spotify can't do that right now"
 	case errors.Is(err, playback.ErrRateLimited):
 		return "Too many requests - wait a moment"
 	case errors.Is(err, playback.ErrSpotifyDown):
@@ -163,11 +165,19 @@ func (a *App) ToggleLoop() {
 // The error carries the same wording the bar uses for a failed command;
 // the underlying cause goes to the log.
 func (a *App) GetNowPlaying() (playback.PlaybackState, error) {
-	state, err := retryOnAuthFailure(a, playback.NowPlaying)
+	var state playback.PlaybackState
+	err := playback.ErrRateLimited
+	if !playback.PollingPaused() {
+		state, err = retryOnAuthFailure(a, playback.NowPlaying)
+	}
 	// Every read, failed or not, is what the desktop sees on Linux.
 	a.ipcPublish(state, err)
 	if err != nil {
-		logging.Printf("[command] now-playing read failed: %v", err)
+		// The 429 itself is in the log already. Every read skipped after
+		// it lands here too, and those aren't worth a line each.
+		if !errors.Is(err, playback.ErrRateLimited) {
+			logging.Printf("[command] now-playing read failed: %v", err)
+		}
 		return playback.PlaybackState{}, errors.New(failureMessage(err))
 	}
 	switch a.stats.Observe(state) {
@@ -244,12 +254,14 @@ func (a *App) runPlayerCommand(name string, expectTrackChange bool, action func(
 	// password change, or the stale one getToken falls back to when its
 	// own refresh failed. Recovering here is why this no longer surfaces
 	// as a failed command the user is told to restart out of.
-	if errors.Is(err, playback.ErrAuthExpired) && a.refresh(token) {
-		token = a.getToken()
-		err = action(token)
+	if errors.Is(err, playback.ErrAuthExpired) {
+		if err = a.replaceRejected(token); err == nil {
+			token = a.getToken()
+			err = action(token)
+		}
 	}
-	// Still rejected - either the refresh failed, or it worked and the
-	// brand new token was turned away just the same. Refreshing has
+	// Still rejected - either the refresh token was turned down, or it
+	// worked and the brand new token was turned away just the same. Refreshing has
 	// nothing left to offer either way, so start a fresh login rather
 	// than leave the user restarting into an identical state.
 	if errors.Is(err, playback.ErrAuthExpired) {
@@ -297,6 +309,12 @@ func (a *App) runPlayerCommand(name string, expectTrackChange bool, action func(
 	// otherwise the command just appears to do nothing.
 	if errors.Is(err, playback.ErrNoActiveDevice) {
 		runtime.EventsEmit(a.ctx, "no-device")
+		return err
+	}
+	// Refused as things stand, a play while something already plays for
+	// one. The bar says so and then reads the state afresh.
+	if errors.Is(err, playback.ErrRestricted) {
+		runtime.EventsEmit(a.ctx, "command-failed", failureMessage(err))
 		return err
 	}
 	// The start time rides along so the frontend can report a total that

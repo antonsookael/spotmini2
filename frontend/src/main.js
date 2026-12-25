@@ -235,6 +235,7 @@ let fetchSeq = 0
 // committing - it needs to look at an answer before deciding whether
 // showing it would be an improvement or a step backwards.
 function applyPlaybackState(state) {
+  if (showingReadFailure) clearBarMessage()
   if (!state.item || !state.item.name) {
     currentSong = ''
     currentSpotifyURI = ''
@@ -265,7 +266,7 @@ function applyPlaybackState(state) {
 // True when the last read failed. Two things depend on knowing the
 // difference between "Spotify says nothing is playing" and "Spotify
 // didn't answer": the bar says so instead of claiming idleness, and the
-// ticker below keeps its slow cadence rather than the two-second one it
+// ticker below keeps its slow cadence rather than the quicker one it
 // uses while genuinely idle - which, against an endpoint that just rate
 // limited us, is the difference between recovering and staying stuck.
 let readFailed = false
@@ -284,7 +285,12 @@ async function fetchNowPlaying() {
     // The track state is deliberately left alone. It's the last thing
     // Spotify actually said, and a failed read is no reason to claim
     // the song stopped - it only means we can't see it right now.
-    showBarMessage(String((err && err.message) || err), 4000)
+    //
+    // Stays up until a read works, and never causes one: this used to be
+    // an ordinary four-second notice, which reads again as it goes away,
+    // so a failing read repeated every four seconds instead of ten.
+    showBarMessage(String((err && err.message) || err), 30000, false)
+    showingReadFailure = true
   }
 }
 
@@ -304,11 +310,12 @@ let idleSecondsSinceCheck = 0
 // hit this in its dead zone and fail every second from then on.
 let confirmingPick = false
 
-// How often to re-check while nothing is playing. Two seconds normally,
-// so starting a song elsewhere shows up promptly - but a read that
+// How often to re-check while nothing is playing. Five seconds normally,
+// so starting a song elsewhere shows up promptly without spending 1800
+// requests an hour of Spotify's quota on an idle bar - but a read that
 // failed backs off to the same cadence as ordinary playback, because
 // the usual reason a read fails is that we asked too often.
-const IDLE_POLL_SECONDS = 2
+const IDLE_POLL_SECONDS = 5
 const FAILED_POLL_SECONDS = 10
 
 setInterval(() => {
@@ -519,8 +526,20 @@ EventsOn('volume-changed', (percent) => {
 // nothing happens and there's no hint why. Shown here rather than as a
 // toast so it's read where the user is already looking.
 let barMessageTimeout = null
+// True while the notice on screen is a failed read's, which the next read
+// that works takes down.
+let showingReadFailure = false
 
-function showBarMessage(text, ms) {
+function clearBarMessage() {
+  clearTimeout(barMessageTimeout)
+  barMessageUntil = 0
+  showingReadFailure = false
+}
+
+// resync reads Spotify again as the notice goes away, for a command that
+// failed; a failed read's own notice must not (see fetchNowPlaying).
+function showBarMessage(text, ms, resync = true) {
+  showingReadFailure = false
   barMessageUntil = Date.now() + ms
   trackInfoEl.textContent = text
   timerEl.textContent = ''
@@ -537,8 +556,9 @@ function showBarMessage(text, ms) {
 
   clearTimeout(barMessageTimeout)
   barMessageTimeout = setTimeout(() => {
-    barMessageUntil = 0
-    fetchNowPlaying()
+    clearBarMessage()
+    if (resync) fetchNowPlaying()
+    else render()
   }, ms)
 }
 

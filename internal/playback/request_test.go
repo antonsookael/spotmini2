@@ -40,6 +40,14 @@ func TestReasonsClassifyTheSameForReadsAndWrites(t *testing.T) {
 			ErrAuthExpired,
 		},
 		{
+			// What a play press gets while Spotify won't take one. Read as
+			// a rejected login, it opened a consent tab.
+			"restriction is not a rejected login",
+			403,
+			`{"error":{"status":403,"message":"Player command failed: Restriction violated","reason":"UNKNOWN"}}`,
+			ErrRestricted,
+		},
+		{
 			"expired token reads as a rejected login",
 			401,
 			`{"error":{"status":401,"message":"The access token expired"}}`,

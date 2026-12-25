@@ -18,6 +18,7 @@ func TestFailureMessageNamesEveryCause(t *testing.T) {
 		{"no token yet", errNotSignedIn, "Signing in to Spotify..."},
 		{"unreachable", fmt.Errorf("%w: dial tcp", playback.ErrUnreachable), "No connection to Spotify"},
 		{"auth", playback.ErrAuthExpired, "Spotify sign-in expired - signing in again"},
+		{"restricted", playback.ErrRestricted, "Spotify can't do that right now"},
 		{"rate limited", playback.ErrRateLimited, "Too many requests - wait a moment"},
 		{"down", playback.ErrSpotifyDown, "Spotify is down - try again later"},
 		{"status", &playback.StatusError{Status: 418}, "Spotify error 418 - try again"},

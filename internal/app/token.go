@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -44,15 +45,21 @@ func (a *App) getToken() string {
 		return token
 	}
 
-	a.refresh(token)
+	a.refresh(token, false)
 
 	a.tokenMu.RLock()
 	defer a.tokenMu.RUnlock()
 	return a.accessToken
 }
 
-// refresh trades the refresh token for a new access token, and reports
-// whether the token in play is now a good one.
+// errNoRefreshToken means there is nothing to refresh with.
+var errNoRefreshToken = errors.New("no refresh token")
+
+// refreshToken is backend.RefreshToken, swapped out by the tests.
+var refreshToken = backend.RefreshToken
+
+// refresh trades the refresh token for a new access token. A nil error
+// means the token in play is now a good one.
 //
 // usedToken is the access token the caller was working with - either the
 // stale one getToken found, or the one Spotify just rejected. It is what
@@ -63,12 +70,18 @@ func (a *App) getToken() string {
 // and invalidates the old one, so two refreshes racing with the same
 // value means one of them comes back invalid_grant.
 //
+// reachable says the caller just had an answer from Spotify, so a refresh
+// that failed for want of a connection is worth repeating right away.
+// Without it, coming back online within the cooldown of the last failed
+// attempt left the expired token in use, and Spotify's 401 to that was
+// taken for a dead login.
+//
 // The network call deliberately happens with no lock held. It used to run
 // under tokenMu's write lock, which meant every hotkey and every poll
 // queued behind it - and with no timeout on the client, a connection that
 // stalled instead of failing froze the whole app for as long as the OS
 // took to give up.
-func (a *App) refresh(usedToken string) bool {
+func (a *App) refresh(usedToken string, reachable bool) error {
 	a.refreshMu.Lock()
 	defer a.refreshMu.Unlock()
 
@@ -76,31 +89,34 @@ func (a *App) refresh(usedToken string) bool {
 	refreshTok := a.refreshTok
 	current := a.accessToken
 	failedAt := a.refreshFailedAt
+	lastErr := a.refreshErr
 	a.tokenMu.RUnlock()
 
 	if refreshTok == "" {
-		return false
+		return errNoRefreshToken
 	}
 	// Someone refreshed while we waited our turn, so the token this
 	// caller had trouble with isn't the one in play any more.
 	if current != usedToken {
-		return true
+		return nil
 	}
 	// A refresh that just failed will not have started working seconds
 	// later, and the callers here include a poll. Without this, one dead
 	// refresh token means a request to Spotify's token endpoint every
 	// couple of seconds for as long as the app is open.
-	if time.Since(failedAt) < refreshRetryCooldown {
-		return false
+	backOnline := reachable && errors.Is(lastErr, backend.ErrNetwork)
+	if lastErr != nil && time.Since(failedAt) < refreshRetryCooldown && !backOnline {
+		return lastErr
 	}
 
-	newToken, err := backend.RefreshToken(refreshTok)
+	newToken, err := refreshToken(refreshTok)
 	if err != nil {
 		logging.Printf("Token refresh failed: %v", err)
 		a.tokenMu.Lock()
 		a.refreshFailedAt = time.Now()
+		a.refreshErr = err
 		a.tokenMu.Unlock()
-		return false
+		return err
 	}
 
 	a.tokenMu.Lock()
@@ -109,14 +125,33 @@ func (a *App) refresh(usedToken string) bool {
 		a.refreshTok = newToken.RefreshToken
 	}
 	a.tokenExpiresAt = newToken.ExpiresAt
-	a.refreshFailedAt = time.Time{}
+	a.refreshFailedAt, a.refreshErr = time.Time{}, nil
 	a.tokenMu.Unlock()
 
 	// To the log file, not just stdout: a built app has no console, and
 	// a refresh is infrequent enough to be worth a line - it's the thing
 	// that goes quiet first when auth starts failing.
 	logging.Printf("Access token refreshed")
-	return true
+	return nil
+}
+
+// replaceRejected gets a new access token after Spotify turned token
+// down. Nil means there is one to try again with. ErrAuthExpired means
+// the login itself is dead and only signing in helps. Anything else is
+// about the moment - no connection, Spotify having trouble - and the
+// login is kept: this distinction is all that stands between a dropped
+// Wi-Fi and a browser tab.
+func (a *App) replaceRejected(token string) error {
+	err := a.refresh(token, true)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errNoRefreshToken) || errors.Is(err, backend.ErrLoginRejected):
+		return playback.ErrAuthExpired
+	case errors.Is(err, backend.ErrNetwork):
+		return fmt.Errorf("%w: %v", playback.ErrUnreachable, err)
+	}
+	return fmt.Errorf("%w: %v", playback.ErrSpotifyDown, err)
 }
 
 // errNotSignedIn is what a read answers with while the launch sign-in
@@ -151,15 +186,12 @@ func retryOnAuthFailure[T any](a *App, read func(token string) (T, error)) (T, e
 	if !errors.Is(err, playback.ErrAuthExpired) {
 		return value, err
 	}
-	if !a.refresh(token) {
-		a.reauthorize()
-		return value, err
+	if err = a.replaceRejected(token); err == nil {
+		value, err = read(a.getToken())
 	}
-
-	value, err = read(a.getToken())
-	// Rejected again on a token minted seconds ago. The credential isn't
-	// stale, the grant behind it is - which no further refreshing will
-	// change.
+	// Either Spotify turned the refresh token down, or it rejected a
+	// token minted seconds ago. The credential isn't stale, the grant
+	// behind it is - which no further refreshing will change.
 	if errors.Is(err, playback.ErrAuthExpired) {
 		a.reauthorize()
 	}
@@ -185,7 +217,7 @@ func (a *App) setTokens(t backend.TokenResponse) {
 	// A brand new credential is not owed the cooldown the old one
 	// earned by failing - without this, a fresh sign-in still sat out
 	// the backoff before anything would refresh again.
-	a.refreshFailedAt = time.Time{}
+	a.refreshFailedAt, a.refreshErr = time.Time{}, nil
 }
 
 // reauthorize throws the saved token away and asks for consent again,
@@ -321,7 +353,7 @@ func (a *App) reauthorize() {
 	go func() {
 		defer a.releaseSignIn()
 
-		logging.Printf("Spotify rejected the token even after refreshing it - asking for consent again")
+		logging.Printf("Spotify rejected the login - asking for consent again")
 
 		// Removed before the flow starts, so a login the user abandons
 		// doesn't leave the dead credential behind to be picked up and
@@ -363,7 +395,7 @@ func (a *App) startTokenRefreshLoop() {
 		// Through refresh() like everything else, so a tick that lands
 		// while a command is already refreshing doesn't spend the same
 		// rotating refresh token a second time.
-		a.refresh(a.currentAccessToken())
+		a.refresh(a.currentAccessToken(), false)
 	}
 }
 

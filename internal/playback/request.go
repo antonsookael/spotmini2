@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,8 +40,14 @@ var (
 	// aren't separated: the difference changes nothing the user does.
 	ErrAuthExpired = errors.New("spotify rejected the login")
 
-	// ErrRateLimited is Spotify's 429 - self-inflicted by holding a
-	// hotkey down, and over within seconds.
+	// ErrRestricted is a 403 about the command rather than the login:
+	// "Restriction violated" for a play or pause Spotify won't take right
+	// now. Signing in again changes nothing about it - it used to be read
+	// as ErrAuthExpired, which opened a consent tab on a play press.
+	ErrRestricted = errors.New("spotify refused the command")
+
+	// ErrRateLimited is Spotify's 429. The bar's polling stops for a while
+	// after one - see PollingPaused.
 	ErrRateLimited = errors.New("too many requests")
 
 	// ErrSpotifyDown is any 5xx: their end, not ours, and not worth
@@ -132,11 +139,14 @@ func rejectionError(action string, status int, body []byte) error {
 	}
 
 	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		// 403 only reaches here when it carried no reason code, which in
-		// practice means the token lacks the scope for this endpoint -
-		// the same fix as an expired one.
+	case status == http.StatusUnauthorized:
 		return ErrAuthExpired
+	case status == http.StatusForbidden && bytes.Contains(bytes.ToLower(body), []byte("client scope")):
+		// "Insufficient client scope": the token lacks the scope for this
+		// endpoint - the same fix as an expired one.
+		return ErrAuthExpired
+	case status == http.StatusForbidden:
+		return ErrRestricted
 	case status == http.StatusTooManyRequests:
 		return ErrRateLimited
 	case status >= 500:
@@ -186,6 +196,10 @@ func doPlayerGet(url, accessToken string) ([]byte, error) {
 		// %s rather than as the format string: a response body can
 		// contain a stray % that would otherwise be read as a verb.
 		logging.Printf("%s", fmt.Sprintf("[spotify] %s -> %d %s in %s", action, resp.StatusCode, string(body), took(start)))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			retryAfter := resp.Header.Get("Retry-After")
+			logging.Printf("Rate limited (Retry-After %q) - not polling for %s", retryAfter, pollGate.close(retryAfter))
+		}
 
 		// Same classification writes get: a read refused because the
 		// account isn't Premium has to reach the caller as
@@ -194,6 +208,7 @@ func doPlayerGet(url, accessToken string) ([]byte, error) {
 		return nil, rejectionError(action, resp.StatusCode, body)
 	}
 
+	pollGate.open()
 	fmt.Printf("[spotify] %s -> %d in %s\n", action, resp.StatusCode, took(start))
 
 	// Distinguished from a body the caller can parse, rather than

@@ -26,6 +26,13 @@ import (
 // genuinely needs the user to log in again.
 var ErrNetwork = errors.New("could not reach spotify")
 
+// ErrLoginRejected means Spotify itself turned the login down - the
+// refresh token is revoked or no longer valid - so only signing in again
+// helps. Any other failure to get a token (no connection, a rate limit,
+// a server error on their side) says nothing about the login, and must
+// never be answered by opening a browser.
+var ErrLoginRejected = errors.New("spotify rejected the saved login")
+
 // defaultClientID is spotmini's own Spotify app Client ID, baked in so
 // downloaded builds work without every user registering their own
 // Spotify app. That's safe with the Authorization Code + PKCE flow
@@ -309,7 +316,7 @@ func exchangeForToken(data url.Values) (TokenResponse, error) {
 	// silently "succeeds" with every field empty instead of surfacing
 	// the failure, unless the status code is checked here too.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return TokenResponse{}, fmt.Errorf("spotify returned status %d: %s", resp.StatusCode, string(body))
+		return TokenResponse{}, tokenError(resp.StatusCode, body)
 	}
 
 	var token TokenResponse
@@ -323,6 +330,25 @@ func exchangeForToken(data url.Values) (TokenResponse, error) {
 	token.ExpiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
 
 	return token, nil
+}
+
+// tokenError turns a refusal from the token endpoint into an error, and
+// decides whether it is about the login or just a bad moment.
+//
+// Only a 400 or 401 carrying an OAuth error code is Spotify saying no to
+// this login. The body is checked as well as the status because a proxy
+// or a captive portal can answer with those too, and it knows nothing
+// about the login.
+func tokenError(status int, body []byte) error {
+	var refusal struct {
+		Error string `json:"error"`
+	}
+	refused := (status == http.StatusBadRequest || status == http.StatusUnauthorized) &&
+		json.Unmarshal(body, &refusal) == nil && refusal.Error != ""
+	if refused {
+		return fmt.Errorf("%w: status %d: %s", ErrLoginRejected, status, string(body))
+	}
+	return fmt.Errorf("spotify returned status %d: %s", status, string(body))
 }
 
 func saveToken(token TokenResponse) {
@@ -370,26 +396,27 @@ func loadToken() (TokenResponse, error) {
 	return token, nil
 }
 
-// refreshWhenReachable retries a refresh for as long as the only thing
-// wrong is that Spotify can't be reached, backing off up to a minute
-// between attempts. Opening the laptop with no network used to leave
+// refreshWhenReachable retries a refresh until Spotify either gives a
+// token or turns the login down, backing off up to a minute between
+// attempts. Opening the laptop with no network used to leave
 // the app permanently dead: the failed refresh was indistinguishable
 // from a rejected token, so it launched a browser login and then
 // blocked forever on a callback that could never arrive, with nothing
-// retrying once the network returned. Any answer Spotify actually
-// gives - including a genuinely invalid token - returns immediately so
-// the real login flow still runs.
+// retrying once the network returned. A server error or a rate limit is
+// waited out the same way: neither says anything about the login. A
+// genuinely invalid token returns immediately so the real login flow
+// still runs.
 func refreshWhenReachable(refresh string) (TokenResponse, error) {
 	const maxBackoff = 60 * time.Second
 	backoff := 2 * time.Second
 
 	for {
 		token, err := RefreshToken(refresh)
-		if !errors.Is(err, ErrNetwork) {
+		if err == nil || errors.Is(err, ErrLoginRejected) {
 			return token, err
 		}
 
-		logging.Printf("Spotify unreachable, retrying token refresh in %s", backoff)
+		logging.Printf("Token refresh failed, retrying in %s: %v", backoff, err)
 		time.Sleep(backoff)
 		if backoff < maxBackoff {
 			backoff *= 2
